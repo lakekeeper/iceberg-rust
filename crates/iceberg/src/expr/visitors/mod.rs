@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::spec::{Datum, PrimitiveType};
+
 pub(crate) mod bloom_filter_evaluator;
 pub(crate) mod bound_predicate_visitor;
 pub(crate) mod expression_evaluator;
@@ -27,3 +29,13 @@ pub(crate) mod rewrite_not;
 pub(crate) mod row_group_metrics_evaluator;
 pub(crate) mod strict_metrics_evaluator;
 pub(crate) mod strict_projection;
+
+fn scalar_bound(bound: Option<&Datum>) -> Option<&Datum> {
+    // Geospatial bounds encode bounding-box coordinates, not ordered column values.
+    bound.filter(|datum| {
+        !matches!(
+            datum.data_type(),
+            PrimitiveType::Geometry(_) | PrimitiveType::Geography(_)
+        )
+    })
+}
