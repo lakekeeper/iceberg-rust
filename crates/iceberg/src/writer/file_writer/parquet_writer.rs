@@ -3461,13 +3461,19 @@ mod tests {
             ),
         ];
 
+        let parquet_schema = parquet::arrow::ArrowSchemaConverter::new()
+            .convert(&schema_to_arrow_schema(&schema).unwrap())
+            .unwrap();
         for (i, (chunks, expected)) in cases.into_iter().enumerate() {
             let mut min_max_agg = MinMaxColAggregator::new(schema.clone());
             let field_id = chunks[0].0;
             for (field_id, statistics, num_values) in chunks {
-                min_max_agg
-                    .update(field_id, &statistics, num_values)
+                let column = ColumnChunkMetaData::builder(parquet_schema.column(field_id as usize))
+                    .set_num_values(num_values)
+                    .set_statistics(statistics)
+                    .build()
                     .unwrap();
+                min_max_agg.update(field_id, &column).unwrap();
             }
             let (lower_bounds, upper_bounds) = min_max_agg.produce();
             let (expected_lower, expected_upper) = match expected {
