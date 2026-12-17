@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use apache_avro::Reader as AvroReader;
-use apache_avro::error::Details;
 use apache_avro::schema::RecordField;
 pub use writer::*;
 
@@ -39,7 +38,7 @@ use super::{
     TableMetadataRef, Type, UNASSIGNED_SEQUENCE_NUMBER,
 };
 use crate::avro::{
-    FIELD_ID_PROP, ICEBERG_FIELD_NAME_PROP, Resolved, define_named_types_once, sanitize_field_names,
+    FIELD_ID_PROP, ICEBERG_FIELD_NAME_PROP, Resolved, SchemaRepairs, repair_schema, rewrite_schema,
 };
 use crate::error::{Error, Result, invalid_data};
 
@@ -162,78 +161,44 @@ fn rewrite_rejected_header(
     error: apache_avro::Error,
     location: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let mut rewritten = bs.to_vec();
-    let mut renamed = None;
-    let mut repeated = None;
-    let mut retry_error: Option<apache_avro::Error> = None;
-    loop {
-        let rewrite = match retry_error.as_ref().unwrap_or(&error).details() {
-            // Java writes non-ASCII field names as they are, and iceberg-rust
-            // wrote partition field names as they are.
-            Details::FieldName(_) if renamed.is_none() => {
-                sanitize_field_names(&rewritten).map(|rewrite| {
-                    rewrite.map(|(bs, names)| {
-                        renamed = Some(names);
-                        bs
-                    })
-                })
-            }
-            // iceberg-rust repeated `decimal` definitions before
-            // `schema_to_avro_schema` defined each named type once, so this
-            // fallback stays while tables can contain manifests it wrote.
-            Details::AmbiguousSchemaDefinition(_) if repeated.is_none() => {
-                define_named_types_once(&rewritten).map(|rewrite| {
-                    rewrite.map(|(bs, names)| {
-                        repeated = Some(names);
-                        bs
-                    })
-                })
-            }
-            _ => {
-                return Err(match retry_error {
-                    None => error.into(),
-                    Some(retry_error) => Error::from(error).with_context(
-                        "error after rewriting the Avro header",
-                        retry_error.to_string(),
-                    ),
-                });
-            }
-        };
-        match rewrite {
-            Ok(Some(bs)) => rewritten = bs,
-            Ok(None) => return Err(error.into()),
-            Err(rewrite_error) => {
-                return Err(Error::from(error)
-                    .with_context("error rewriting the Avro header", rewrite_error.to_string()));
-            }
-        }
-        if let Err(e) = AvroReader::new(rewritten.as_slice()) {
-            retry_error = Some(e);
-            continue;
-        }
-        let location = location.unwrap_or("<unknown location>");
-        if let Some(renamed) = renamed {
+    // This fallback stays, as Java writes field names with non-ASCII letters as
+    // they are, and tables can hold manifests that older iceberg-rust versions
+    // wrote. `apache-avro` reads the header up to the schema before it rejects
+    // the schema, so a rewrite fails only when `error` has another cause, and
+    // `error` is then the one to return.
+    let Ok(Some((rewritten, repairs))) = rewrite_schema(bs, |schema| repair_schema(schema, &error))
+    else {
+        return Err(error.into());
+    };
+    if let Err(retry_error) = AvroReader::new(rewritten.as_slice()) {
+        return Err(Error::from(error).with_context(
+            "error after rewriting the Avro header",
+            retry_error.to_string(),
+        ));
+    }
+    let location = location.unwrap_or("<unknown location>");
+    let SchemaRepairs { renamed, repeated } = repairs;
+    if !renamed.is_empty() {
+        tracing::debug!(
+            "Manifest {location} has Avro field names {renamed:?} that Avro doesn't allow. \
+             Reading it with the names sanitized."
+        );
+    }
+    if !repeated.is_empty() {
+        if WARNED_REPEATED_DEFINITIONS.swap(true, Ordering::Relaxed) {
             tracing::debug!(
-                "Manifest {location} has Avro field names {renamed:?} that Avro doesn't allow. \
-                 Reading it with the names sanitized."
+                "Manifest {location} defines Avro named types {repeated:?} more than once."
+            );
+        } else {
+            tracing::warn!(
+                "Manifest {location} defines Avro named types {repeated:?} more than once, \
+                 which the Avro specification doesn't allow. Reading it with each repeated \
+                 definition replaced by a reference to the first. Later manifests like \
+                 this are logged at debug level."
             );
         }
-        if let Some(repeated) = repeated {
-            if WARNED_REPEATED_DEFINITIONS.swap(true, Ordering::Relaxed) {
-                tracing::debug!(
-                    "Manifest {location} defines Avro named types {repeated:?} more than once."
-                );
-            } else {
-                tracing::warn!(
-                    "Manifest {location} defines Avro named types {repeated:?} more than once, \
-                     which the Avro specification doesn't allow. Reading it with each repeated \
-                     definition replaced by a reference to the first. Later manifests like \
-                     this are logged at debug level."
-                );
-            }
-        }
-        return Ok(rewritten);
     }
+    Ok(rewritten)
 }
 
 /// `partition_type` with each field named as the writer's Avro field. Java
@@ -2430,7 +2395,7 @@ mod tests {
                 _ => {}
             }
         }
-        crate::avro::rewrite_schema(bs, |schema| {
+        rewrite_schema(bs, |schema| {
             rename(schema, renames);
             Some(())
         })

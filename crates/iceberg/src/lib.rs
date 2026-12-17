@@ -80,7 +80,7 @@ pub use catalog::*;
 
 pub mod table;
 
-mod avro;
+pub mod avro;
 pub mod cache;
 pub mod compression;
 pub mod cow_rewrite;

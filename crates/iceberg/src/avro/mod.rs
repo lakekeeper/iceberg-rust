@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Avro related codes.
+//! Parsing the writer schemas of Iceberg's Avro files, such as manifests.
 mod deserializer;
 mod named_types;
 mod schema;
 pub(crate) use deserializer::Resolved;
-pub(crate) use named_types::{define_named_types_once, sanitize_field_names};
 #[cfg(test)]
-pub(crate) use named_types::{define_named_types_repeatedly, rewrite_schema};
+pub(crate) use named_types::define_named_types_repeatedly;
+pub use named_types::parse_writer_schema;
+pub(crate) use named_types::{SchemaRepairs, repair_schema, rewrite_schema};
 pub(crate) use schema::*;

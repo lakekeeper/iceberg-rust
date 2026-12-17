@@ -33,37 +33,92 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 use apache_avro::Schema as AvroSchema;
+use apache_avro::error::Details;
 use apache_avro::reader::datum::GenericDatumReader;
-use apache_avro::schema::MapSchema;
+use apache_avro::schema::{MapSchema, ResolvedSchema};
 use apache_avro::types::Value as AvroValue;
 use apache_avro::writer::datum::GenericDatumWriter;
 use serde_json::{Map, Value as JsonValue};
 
 use super::{ICEBERG_FIELD_NAME_PROP, is_valid_avro_name, sanitize_avro_name};
-use crate::Result;
 use crate::error::invalid_data;
+use crate::{Error, Result};
 
 const MAGIC: &[u8] = b"Obj\x01";
 const SCHEMA_KEY: &str = "avro.schema";
 
-/// Rewrites the header of an Avro object container file so that each named type
-/// is defined once and referenced by name afterwards. Returns the rewritten
-/// file and the full names of the repeated types, or `None` if a repeated
-/// definition differs from the first one, which leaves the file ambiguous.
-pub(crate) fn define_named_types_once(bs: &[u8]) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-    rewrite_schema(bs, reference_repeated_definitions)
+/// Parses the `avro.schema` value of an Avro file header, repairing known writer bugs.
+///
+/// A record field name that Avro does not allow comes back sanitized, with the
+/// original name in `iceberg-field-name` unless the field already has one. A
+/// repeated definition of a named type comes back as a reference to the first.
+/// Neither repair changes how the schema decodes records.
+///
+/// # Errors
+///
+/// Every error has kind [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid).
+/// If `json` is not JSON, the error's source is the `serde_json` error. If
+/// `apache-avro` rejects the schema and this function does not repair it, the
+/// source is `apache-avro`'s error. This includes a schema with two different
+/// definitions of one name. If the repaired schema is still invalid, the
+/// source is `apache-avro`'s error for the original schema, and the context
+/// `error after repairing the Avro schema` holds its error for the repaired one.
+pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
+    let mut schema: JsonValue = serde_json::from_slice(json)?;
+    let error = match parse_resolved(&schema) {
+        Ok(parsed) => return Ok(parsed),
+        Err(error) => error,
+    };
+    if repair_schema(&mut schema, &error).is_none() {
+        return Err(error.into());
+    }
+    parse_resolved(&schema).map_err(|retry_error| {
+        Error::from(error).with_context(
+            "error after repairing the Avro schema",
+            retry_error.to_string(),
+        )
+    })
 }
 
-/// Rewrites the header of an Avro object container file so that each record
-/// field name that Avro does not allow is sanitized, with the original name in
-/// `iceberg-field-name` unless the field has one. Returns the rewritten file and
-/// the original names, or `None` if all names are valid.
-pub(crate) fn sanitize_field_names(bs: &[u8]) -> Result<Option<(Vec<u8>, Vec<String>)>> {
-    rewrite_schema(bs, |schema| {
-        let mut renamed = Vec::new();
-        sanitize_record_field_names(schema, &mut renamed);
-        (!renamed.is_empty()).then_some(renamed)
-    })
+/// Parses `schema` and resolves the names it references, as `apache-avro`
+/// does when it reads a file's header.
+fn parse_resolved(schema: &JsonValue) -> apache_avro::AvroResult<AvroSchema> {
+    let parsed = AvroSchema::parse(schema)?;
+    ResolvedSchema::try_from(&parsed)?;
+    Ok(parsed)
+}
+
+/// What [`repair_schema`] changed in a schema.
+pub(crate) struct SchemaRepairs {
+    /// The field names that Avro does not allow, before they were sanitized.
+    pub(crate) renamed: Vec<String>,
+    /// The full name of each repeated definition that became a reference.
+    pub(crate) repeated: Vec<String>,
+}
+
+/// Repairs `schema` if `apache-avro` rejected it with `error` for one of the
+/// two writer bugs this module describes. Sanitizes each record field name
+/// that Avro does not allow, with the original name in `iceberg-field-name`
+/// unless the field has one, and replaces each repeated definition of a named
+/// type with a reference to the first. Returns `None` if `error` has another
+/// cause, if nothing changed, or if a repeated definition differs from the
+/// first one.
+pub(crate) fn repair_schema(
+    schema: &mut JsonValue,
+    error: &apache_avro::Error,
+) -> Option<SchemaRepairs> {
+    if !matches!(
+        error.details(),
+        Details::FieldName(_) | Details::AmbiguousSchemaDefinition(_)
+    ) {
+        return None;
+    }
+    // A schema with both bugs fails on its field names first, as `apache-avro`
+    // checks them before it resolves named types, so both repairs run.
+    let mut renamed = Vec::new();
+    sanitize_record_field_names(schema, &mut renamed);
+    let repeated = reference_repeated_definitions(schema)?;
+    (!renamed.is_empty() || !repeated.is_empty()).then_some(SchemaRepairs { renamed, repeated })
 }
 
 fn sanitize_record_field_names(schema: &mut JsonValue, renamed: &mut Vec<String>) {
@@ -347,6 +402,60 @@ mod tests {
         assert_eq!(
             schema["fields"][3]["type"]["fields"][0]["type"],
             json!("x.f")
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_repairs_both_writer_bugs() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "größe", "type": ["null", decimal_10_2()]},
+            {"name": "b", "type": ["null", decimal_10_2()]},
+        ]});
+
+        let parsed = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
+
+        let expected = AvroSchema::parse(&json!({"type": "record", "name": "r", "fields": [
+            {"name": "gr_xF6_xDFe", "type": ["null", decimal_10_2()], "iceberg-field-name": "größe"},
+            {"name": "b", "type": ["null", "decimal_10_2"]},
+        ]}))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_rejects_different_definitions() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": {"type": "fixed", "name": "f", "size": 4}},
+            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 8}},
+        ]});
+
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid => Failure in conversion with avro, source: \
+             Two named schema defined for same fullname: f."
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_reports_error_after_repair() {
+        // Sanitizing `größe` gives the name of the second field.
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "größe", "type": "int"},
+            {"name": "gr_xF6_xDFe", "type": "int"},
+        ]});
+
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid, context: { error after repairing the Avro schema: \
+             Duplicate field name gr_xF6_xDFe } => Failure in conversion with avro, \
+             source: Invalid field name größe"
         );
     }
 

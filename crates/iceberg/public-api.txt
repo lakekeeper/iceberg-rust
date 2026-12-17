@@ -135,6 +135,8 @@ pub fn iceberg::arrow::datum_to_arrow_type_with_ree(datum: &iceberg::spec::Datum
 pub fn iceberg::arrow::schema_to_arrow_schema(schema: &iceberg::spec::Schema) -> iceberg::Result<arrow_schema::schema::Schema>
 pub fn iceberg::arrow::strip_metadata_from_schema(schema: &arrow_schema::schema::Schema) -> iceberg::Result<arrow_schema::schema::Schema>
 pub fn iceberg::arrow::type_to_arrow_type(ty: &iceberg::spec::Type) -> iceberg::Result<arrow_schema::datatype::DataType>
+pub mod iceberg::avro
+pub fn iceberg::avro::parse_writer_schema(json: &[u8]) -> iceberg::Result<apache_avro::schema::Schema>
 pub mod iceberg::cache
 pub trait iceberg::cache::ObjectCache<K, V>: core::marker::Send + core::marker::Sync
 pub fn iceberg::cache::ObjectCache::get(&self, key: &K) -> core::option::Option<V>
