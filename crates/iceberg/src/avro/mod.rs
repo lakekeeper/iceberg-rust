@@ -23,5 +23,5 @@ pub(crate) use deserializer::Resolved;
 #[cfg(test)]
 pub(crate) use named_types::define_named_types_repeatedly;
 pub use named_types::parse_writer_schema;
-pub(crate) use named_types::{SchemaRepairs, repair_schema, rewrite_schema};
+pub(crate) use named_types::{SchemaRepairs, is_repairable, repair_schema, rewrite_schema};
 pub(crate) use schema::*;

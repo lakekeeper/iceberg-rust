@@ -47,29 +47,29 @@ use crate::{Error, Result};
 const MAGIC: &[u8] = b"Obj\x01";
 const SCHEMA_KEY: &str = "avro.schema";
 
-/// Parses the `avro.schema` value of an Avro file header, repairing known writer bugs.
+/// Parses the `avro.schema` value of an Avro file header, repairing two kinds
+/// of schema that `apache-avro` rejects.
 ///
 /// A record field name that Avro does not allow comes back sanitized, with the
 /// original name in `iceberg-field-name` unless the field already has one. A
 /// repeated definition of a named type comes back as a reference to the first.
-/// Neither repair changes how the schema decodes records.
+/// Neither repair changes the binary encoding, but decoded records carry the
+/// sanitized field names.
 ///
 /// # Errors
 ///
-/// Every error has kind [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid).
-/// If `json` is not JSON, the error's source is the `serde_json` error. If
-/// `apache-avro` rejects the schema and this function does not repair it, the
-/// source is `apache-avro`'s error. This includes a schema with two different
-/// definitions of one name. If the repaired schema is still invalid, the
-/// source is `apache-avro`'s error for the original schema, and the context
-/// `error after repairing the Avro schema` holds its error for the repaired one.
+/// Returns an error of kind [`ErrorKind::DataInvalid`](crate::ErrorKind::DataInvalid)
+/// if `json` is not JSON, or if `apache-avro` rejects the schema and no repair
+/// makes it valid. For a rejected schema, the error's source is `apache-avro`'s
+/// error for the schema as written. When the repaired schema is rejected too,
+/// the error's `Display` also shows that error.
 pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
     let mut schema: JsonValue = serde_json::from_slice(json)?;
     let error = match parse_resolved(&schema) {
         Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
-    if repair_schema(&mut schema, &error).is_none() {
+    if !is_repairable(&error) || repair_schema(&mut schema).is_none() {
         return Err(error.into());
     }
     parse_resolved(&schema).map_err(|retry_error| {
@@ -80,12 +80,22 @@ pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
     })
 }
 
-/// Parses `schema` and resolves the names it references, as `apache-avro`
-/// does when it reads a file's header.
+/// Parses `schema` and resolves its names, as `apache-avro` does when it reads
+/// a file's header. Resolving finds a repeated definition, which parsing
+/// accepts. Returns the parsed schema.
 fn parse_resolved(schema: &JsonValue) -> apache_avro::AvroResult<AvroSchema> {
     let parsed = AvroSchema::parse(schema)?;
     ResolvedSchema::try_from(&parsed)?;
     Ok(parsed)
+}
+
+/// Whether `apache-avro` rejected a schema with `error` for one of the two
+/// causes [`repair_schema`] repairs.
+pub(crate) fn is_repairable(error: &apache_avro::Error) -> bool {
+    matches!(
+        error.details(),
+        Details::FieldName(_) | Details::AmbiguousSchemaDefinition(_)
+    )
 }
 
 /// What [`repair_schema`] changed in a schema.
@@ -96,25 +106,17 @@ pub(crate) struct SchemaRepairs {
     pub(crate) repeated: Vec<String>,
 }
 
-/// Repairs `schema` if `apache-avro` rejected it with `error` for one of the
-/// two writer bugs this module describes. Sanitizes each record field name
-/// that Avro does not allow, with the original name in `iceberg-field-name`
-/// unless the field has one, and replaces each repeated definition of a named
-/// type with a reference to the first. Returns `None` if `error` has another
-/// cause, if nothing changed, or if a repeated definition differs from the
-/// first one.
-pub(crate) fn repair_schema(
-    schema: &mut JsonValue,
-    error: &apache_avro::Error,
-) -> Option<SchemaRepairs> {
-    if !matches!(
-        error.details(),
-        Details::FieldName(_) | Details::AmbiguousSchemaDefinition(_)
-    ) {
-        return None;
-    }
-    // A schema with both bugs fails on its field names first, as `apache-avro`
-    // checks them before it resolves named types, so both repairs run.
+/// Repairs a schema that `apache-avro` rejected for a reason
+/// [`is_repairable`] accepts. Sanitizes each record field name that Avro does
+/// not allow, with the original name in `iceberg-field-name` unless the field
+/// has one, and replaces each repeated definition of a named type with a
+/// reference to the first. Returns `None` if nothing changed or if
+/// [`reference_repeated_definitions`] declines; `schema` may then be partly
+/// changed.
+pub(crate) fn repair_schema(schema: &mut JsonValue) -> Option<SchemaRepairs> {
+    // A schema with both problems fails on its field names first, as
+    // `apache-avro` checks them before it resolves named types, so both
+    // repairs run.
     let mut renamed = Vec::new();
     sanitize_record_field_names(schema, &mut renamed);
     let repeated = reference_repeated_definitions(schema)?;
@@ -244,7 +246,7 @@ pub(crate) fn define_named_types_repeatedly(bs: &[u8]) -> Vec<u8> {
 
 /// Replaces each repeated definition of a named type in `schema` with its full
 /// name. Returns the replaced names, or `None` if a repeated definition differs
-/// from the first one.
+/// from the first one or if a named type has no [`full_name`].
 fn reference_repeated_definitions(schema: &mut JsonValue) -> Option<Vec<String>> {
     let mut defined = HashMap::new();
     let mut repeated = Vec::new();
@@ -253,7 +255,8 @@ fn reference_repeated_definitions(schema: &mut JsonValue) -> Option<Vec<String>>
 
 /// Walks `schema` in the order Avro resolves names, recording each named type's
 /// definition without its name. Returns `false` on a repeated name whose
-/// definition differs from the first one.
+/// definition differs from the first one, and on a named type without a
+/// [`full_name`].
 fn reference_repeated(
     schema: &mut JsonValue,
     namespace: Option<&str>,
@@ -290,8 +293,8 @@ fn reference_repeated(
     }
 
     let Some(full_name) = full_name(object, namespace) else {
-        // Leave a malformed schema for apache-avro to report.
-        return true;
+        // A reference to this type could name another type, or it has no name.
+        return false;
     };
     let mut definition = object.clone();
     definition.remove("name");
@@ -317,23 +320,44 @@ fn reference_repeated(
     }
 }
 
-/// The full name of a named type, following the Avro specification: a name
+/// The full name of a named type, as `apache-avro` resolves it: a name
 /// containing a dot is already full, and otherwise the type's own `namespace`
-/// or the enclosing namespace qualifies it.
+/// or the enclosing namespace qualifies it. A `namespace` that is not a string
+/// counts as missing.
+///
+/// Returns `None` where a reference to the full name could name another type,
+/// and for a type without a name. The first case covers names in
+/// [`TYPE_KEYWORDS`], and a name with a leading dot or a name without a dot in
+/// an empty `namespace`: `apache-avro` gives such a type no namespace when it
+/// parses the schema, but the enclosing one when it resolves names and decodes
+/// records.
 fn full_name(object: &Map<String, JsonValue>, enclosing_namespace: Option<&str>) -> Option<String> {
     let name = object.get("name")?.as_str()?;
-    if name.contains('.') {
-        return Some(name.to_string());
-    }
-    let namespace = match object.get("namespace") {
-        Some(namespace) => namespace.as_str(),
-        None => enclosing_namespace,
+    let namespace = object.get("namespace").and_then(JsonValue::as_str);
+    let full_name = if name.contains('.') {
+        name.to_string()
+    } else {
+        match namespace.or(enclosing_namespace) {
+            Some("") => return None,
+            Some(namespace) => format!("{namespace}.{name}"),
+            None => name.to_string(),
+        }
     };
-    Some(match namespace {
-        Some(namespace) if !namespace.is_empty() => format!("{namespace}.{name}"),
-        _ => name.to_string(),
-    })
+    let declined = name.starts_with('.') || TYPE_KEYWORDS.contains(&full_name.as_str());
+    (!declined).then_some(full_name)
 }
+
+/// Names a repair must not write as a reference. `apache-avro` reads a
+/// reference named after a primitive type as that type. A reference named
+/// after a complex type, written where a definition was the `type` of an
+/// object, can turn that object into a type of that kind:
+/// `{"type": {"type": "fixed", "name": "fixed", "size": 4}, "name": "n", "size": 2}`
+/// would become `{"type": "fixed", "name": "n", "size": 2}`, a fixed type of
+/// size 2.
+const TYPE_KEYWORDS: [&str; 13] = [
+    "null", "boolean", "int", "long", "float", "double", "bytes", "string", "record", "enum",
+    "array", "map", "fixed",
+];
 
 #[cfg(test)]
 mod tests {
@@ -406,7 +430,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_writer_schema_repairs_both_writer_bugs() {
+    fn test_reference_repeated_definitions_rejects_different_definitions() {
+        let mut schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": {"type": "fixed", "name": "f", "size": 4}},
+            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 8}},
+        ]});
+
+        assert_eq!(reference_repeated_definitions(&mut schema), None);
+    }
+
+    #[test]
+    fn test_parse_writer_schema_repairs_both_problems() {
         let schema = json!({"type": "record", "name": "r", "fields": [
             {"name": "größe", "type": ["null", decimal_10_2()]},
             {"name": "b", "type": ["null", decimal_10_2()]},
@@ -460,12 +494,123 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_repeated_definitions_rejects_different_definitions() {
-        let mut schema = json!({"type": "record", "name": "r", "fields": [
-            {"name": "a", "type": {"type": "fixed", "name": "f", "size": 4}},
-            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 8}},
+    fn test_parse_writer_schema_rejects_namespaces_apache_avro_resolves_differently() {
+        // `apache-avro` resolves `q`'s type as `ns.f`, so `ns.f` is defined twice
+        // with different sizes. `q` must not become a reference to `a`'s type.
+        for (a_type, q_type) in [
+            (
+                json!({"type": "fixed", "name": "f", "size": 4}),
+                json!({"type": "fixed", "name": "f", "namespace": null, "size": 4}),
+            ),
+            (
+                json!({"type": "fixed", "name": "f", "size": 4}),
+                json!({"type": "fixed", "name": "f", "namespace": "", "size": 4}),
+            ),
+            (
+                json!({"type": "fixed", "name": ".f", "size": 4}),
+                json!({"type": "fixed", "name": ".f", "size": 4}),
+            ),
+        ] {
+            let schema = json!({"type": "record", "name": "r", "fields": [
+                {"name": "a", "type": a_type},
+                {"name": "s", "type": {"type": "record", "name": "s", "namespace": "ns", "fields": [
+                    {"name": "p", "type": {"type": "fixed", "name": "f", "size": 2}},
+                    {"name": "q", "type": q_type},
+                ]}},
+            ]});
+
+            assert_eq!(
+                reference_repeated_definitions(&mut schema.clone()),
+                None,
+                "{q_type}"
+            );
+            let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+            assert_eq!(
+                error.to_string(),
+                "DataInvalid => Failure in conversion with avro, source: \
+                 Two named schema defined for same fullname: ns.f.",
+                "{q_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_writer_schema_rejects_repeated_primitive_names() {
+        // A reference to `int` would decode `b` as an `int`.
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": {"type": "fixed", "name": "int", "size": 4}},
+            {"name": "b", "type": {"type": "fixed", "name": "int", "size": 4}},
         ]});
 
-        assert_eq!(reference_repeated_definitions(&mut schema), None);
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid => Failure in conversion with avro, source: \
+             Two named schema defined for same fullname: int."
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_rejects_repeated_complex_type_names() {
+        // A reference to `fixed` would make `b`'s type a new fixed type `other`
+        // of size 2.
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": {"type": "fixed", "name": "fixed", "size": 4}},
+            {"name": "b", "type": {"type": {"type": "fixed", "name": "fixed", "size": 4},
+                                   "name": "other", "size": 2}},
+        ]});
+
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid => Failure in conversion with avro, source: \
+             Two named schema defined for same fullname: fixed."
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_parses_valid_schema_as_written() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": ["null", decimal_10_2()]},
+            {"name": "b", "type": ["null", "decimal_10_2"]},
+        ]});
+
+        let parsed = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            serde_json::to_value(AvroSchema::parse(&schema).unwrap()).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_returns_other_errors_unchanged() {
+        // `größe` would be repaired, but `apache-avro` fails on `a` first.
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "a", "type": "unknown_type"},
+            {"name": "größe", "type": "int"},
+        ]});
+
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid => Failure in conversion with avro, source: \
+             Unknown primitive type: unknown_type"
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_rejects_input_that_is_not_json() {
+        let error = parse_writer_schema(b"{not json").unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid => Failed to parse json string, source: \
+             key must be a string at line 1 column 2"
+        );
     }
 }

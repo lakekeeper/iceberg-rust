@@ -38,7 +38,8 @@ use super::{
     TableMetadataRef, Type, UNASSIGNED_SEQUENCE_NUMBER,
 };
 use crate::avro::{
-    FIELD_ID_PROP, ICEBERG_FIELD_NAME_PROP, Resolved, SchemaRepairs, repair_schema, rewrite_schema,
+    FIELD_ID_PROP, ICEBERG_FIELD_NAME_PROP, Resolved, SchemaRepairs, is_repairable, repair_schema,
+    rewrite_schema,
 };
 use crate::error::{Error, Result, invalid_data};
 
@@ -161,13 +162,14 @@ fn rewrite_rejected_header(
     error: apache_avro::Error,
     location: Option<&str>,
 ) -> Result<Vec<u8>> {
-    // This fallback stays, as Java writes field names with non-ASCII letters as
-    // they are, and tables can hold manifests that older iceberg-rust versions
-    // wrote. `apache-avro` reads the header up to the schema before it rejects
-    // the schema, so a rewrite fails only when `error` has another cause, and
-    // `error` is then the one to return.
-    let Ok(Some((rewritten, repairs))) = rewrite_schema(bs, |schema| repair_schema(schema, &error))
-    else {
+    // Tables hold manifests whose schema `apache-avro` rejects for one of the
+    // two reasons `repair_schema` repairs.
+    if !is_repairable(&error) {
+        return Err(error.into());
+    }
+    // `rewrite_schema` can't fail here: `apache-avro` decoded the whole metadata
+    // map before it rejected the schema.
+    let Ok(Some((rewritten, repairs))) = rewrite_schema(bs, repair_schema) else {
         return Err(error.into());
     };
     if let Err(retry_error) = AvroReader::new(rewritten.as_slice()) {
@@ -2576,15 +2578,39 @@ mod tests {
 
         let err = with_default(subscriber, || Manifest::parse_avro(truncated)).unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        let message = err.to_string();
-        assert!(
-            message.contains("Two named schema defined for same fullname"),
-            "{message}"
+        assert_eq!(
+            err.to_string(),
+            "DataInvalid, context: { error after rewriting the Avro header: \
+             Failed to read marker bytes: failed to fill whole buffer } => \
+             Failure in conversion with avro, source: \
+             Two named schema defined for same fullname: decimal_10_2."
         );
-        assert!(message.contains("Failed to read marker bytes"), "{message}");
         // The fallback logs only manifests that it reads.
         let log = fs::read_to_string(&log_path).unwrap();
         assert!(!log.contains("more than once"), "{log}");
+    }
+
+    #[test]
+    fn test_parse_manifest_returns_other_schema_errors_unchanged() {
+        let bs = fs::read(format!(
+            "{}/testdata/manifests/repeated-decimal-type-definitions.avro",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let bs = rewrite_schema(&bs, |schema| {
+            schema["fields"][0]["type"] = Value::from("unknown_type");
+            Some(())
+        })
+        .unwrap()
+        .unwrap()
+        .0;
+
+        let err = Manifest::parse_avro(&bs).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "DataInvalid => Failure in conversion with avro, source: \
+             Unknown primitive type: unknown_type"
+        );
     }
 }
