@@ -110,16 +110,15 @@ pub(crate) struct SchemaRepairs {
 /// [`is_repairable`] accepts. Sanitizes each record field name that Avro does
 /// not allow, with the original name in `iceberg-field-name` unless the field
 /// has one, and replaces each repeated definition of a named type with a
-/// reference to the first. Returns `None` if nothing changed or if
-/// [`reference_repeated_definitions`] declines; `schema` may then be partly
-/// changed.
+/// reference to the first unless [`reference_repeated_definitions`] declines.
+/// Returns `None` if nothing changed.
 pub(crate) fn repair_schema(schema: &mut JsonValue) -> Option<SchemaRepairs> {
     // A schema with both problems fails on its field names first, as
     // `apache-avro` checks them before it resolves named types, so both
     // repairs run.
     let mut renamed = Vec::new();
     sanitize_record_field_names(schema, &mut renamed);
-    let repeated = reference_repeated_definitions(schema)?;
+    let repeated = reference_repeated_definitions(schema).unwrap_or_default();
     (!renamed.is_empty() || !repeated.is_empty()).then_some(SchemaRepairs { renamed, repeated })
 }
 
@@ -245,12 +244,18 @@ pub(crate) fn define_named_types_repeatedly(bs: &[u8]) -> Vec<u8> {
 }
 
 /// Replaces each repeated definition of a named type in `schema` with its full
-/// name. Returns the replaced names, or `None` if a repeated definition differs
-/// from the first one or if a named type has no [`full_name`].
+/// name. Returns the replaced names. Returns `None` and leaves `schema` as it
+/// is if a repeated definition differs from the first one or if a named type
+/// has no [`full_name`].
 fn reference_repeated_definitions(schema: &mut JsonValue) -> Option<Vec<String>> {
+    let mut referenced = schema.clone();
     let mut defined = HashMap::new();
     let mut repeated = Vec::new();
-    reference_repeated(schema, None, &mut defined, &mut repeated).then_some(repeated)
+    if !reference_repeated(&mut referenced, None, &mut defined, &mut repeated) {
+        return None;
+    }
+    *schema = referenced;
+    Some(repeated)
 }
 
 /// Walks `schema` in the order Avro resolves names, recording each named type's
@@ -431,12 +436,16 @@ mod tests {
 
     #[test]
     fn test_reference_repeated_definitions_rejects_different_definitions() {
-        let mut schema = json!({"type": "record", "name": "r", "fields": [
+        // `b` becomes a reference before `c` makes the repair decline.
+        let original = json!({"type": "record", "name": "r", "fields": [
             {"name": "a", "type": {"type": "fixed", "name": "f", "size": 4}},
-            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 8}},
+            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 4}},
+            {"name": "c", "type": {"type": "fixed", "name": "f", "size": 8}},
         ]});
+        let mut schema = original.clone();
 
         assert_eq!(reference_repeated_definitions(&mut schema), None);
+        assert_eq!(schema, original);
     }
 
     #[test]
@@ -457,6 +466,35 @@ mod tests {
             serde_json::to_value(parsed).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_repairs_field_names_when_a_named_type_has_no_full_name() {
+        // `full_name` returns `None` for these types, so no repeated definition
+        // in the schema becomes a reference. The field names are still sanitized.
+        for named_type in [
+            json!({"type": "fixed", "name": "f", "namespace": "", "size": 4}),
+            json!({"type": "fixed", "name": ".f", "size": 4}),
+            json!({"type": "fixed", "name": "int", "size": 4}),
+        ] {
+            let schema = json!({"type": "record", "name": "r", "fields": [
+                {"name": "größe", "type": "int"},
+                {"name": "b", "type": named_type},
+            ]});
+
+            let parsed = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
+
+            let expected = AvroSchema::parse(&json!({"type": "record", "name": "r", "fields": [
+                {"name": "gr_xF6_xDFe", "type": "int", "iceberg-field-name": "größe"},
+                {"name": "b", "type": named_type},
+            ]}))
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "{named_type}"
+            );
+        }
     }
 
     #[test]
@@ -490,6 +528,24 @@ mod tests {
             "DataInvalid, context: { error after repairing the Avro schema: \
              Duplicate field name gr_xF6_xDFe } => Failure in conversion with avro, \
              source: Invalid field name größe"
+        );
+    }
+
+    #[test]
+    fn test_parse_writer_schema_reports_different_definitions_after_field_name_repair() {
+        let schema = json!({"type": "record", "name": "r", "fields": [
+            {"name": "größe", "type": "int"},
+            {"name": "a", "type": {"type": "fixed", "name": "f", "size": 4}},
+            {"name": "b", "type": {"type": "fixed", "name": "f", "size": 8}},
+        ]});
+
+        let error = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "DataInvalid, context: { error after repairing the Avro schema: \
+             Two named schema defined for same fullname: f. } => Failure in conversion \
+             with avro, source: Invalid field name größe"
         );
     }
 
