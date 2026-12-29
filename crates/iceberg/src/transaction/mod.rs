@@ -296,8 +296,8 @@ mod tests {
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH,
-        ManifestEntry, ManifestFile, Operation, SnapshotReference, SnapshotRetention, Struct,
-        TableMetadata, TableProperties,
+        ManifestEntry, ManifestFile, Operation, Snapshot, SnapshotReference, SnapshotRetention,
+        Struct, Summary, TableMetadata, TableProperties,
     };
     use crate::table::Table;
     use crate::test_utils::{make_encrypted_table, test_runtime};
@@ -422,6 +422,43 @@ mod tests {
             .file_io(FileIO::new_with_memory())
             .runtime(test_runtime())
             .build()
+            .unwrap()
+    }
+
+    /// A table whose `main` is at a parentless snapshot 1 taken at `timestamp_ms`.
+    pub(crate) fn make_table_with_main_at(timestamp_ms: i64) -> Table {
+        let table = make_v2_minimal_table();
+        let snapshot = Snapshot::builder()
+            .with_snapshot_id(1)
+            .with_timestamp_ms(timestamp_ms)
+            .with_sequence_number(1)
+            .with_schema_id(0)
+            .with_manifest_list("memory:///snap-1.avro".to_string())
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .build();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_branch_snapshot(snapshot, MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        table.with_metadata(Arc::new(metadata))
+    }
+
+    /// The timestamp of the snapshot `updates` add.
+    pub(crate) fn added_snapshot_timestamp_ms(updates: &[TableUpdate]) -> i64 {
+        updates
+            .iter()
+            .find_map(|update| match update {
+                TableUpdate::AddSnapshot { snapshot } => Some(snapshot.timestamp_ms()),
+                _ => None,
+            })
             .unwrap()
     }
 

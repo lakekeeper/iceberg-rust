@@ -47,6 +47,15 @@ pub(crate) fn main_branch_retention(metadata: &TableMetadata) -> SnapshotRetenti
     }
 }
 
+/// The timestamp of a new snapshot on `main`: the current time, but later than the parent even when
+/// the parent's writer had a clock running ahead.
+pub(crate) fn new_snapshot_timestamp_ms(metadata: &TableMetadata) -> i64 {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    metadata.current_snapshot().map_or(now_ms, |parent| {
+        now_ms.max(parent.timestamp_ms().saturating_add(1))
+    })
+}
+
 pub(crate) fn generate_unique_snapshot_id(table: &Table) -> i64 {
     let generate_random_id = || -> i64 {
         let (lhs, rhs) = Uuid::new_v4().as_u64_pair();
@@ -701,7 +710,7 @@ impl<'a> SnapshotProducer<'a> {
             None => None,
         };
 
-        let commit_ts = chrono::Utc::now().timestamp_millis();
+        let commit_ts = new_snapshot_timestamp_ms(self.table.metadata());
         let new_snapshot = Snapshot::builder()
             .with_manifest_list(manifest_list_path)
             .with_snapshot_id(self.snapshot_id)
@@ -776,9 +785,10 @@ mod tests {
         Transform, Type,
     };
     use crate::transaction::tests::{
-        make_v2_minimal_table, make_v2_minimal_table_in_catalog, make_v2_table, set_main_retention,
+        added_snapshot_timestamp_ms, make_table_with_main_at, make_v2_minimal_table,
+        make_v2_minimal_table_in_catalog, make_v2_table, set_main_retention,
     };
-    use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::transaction::{ApplyTransactionAction, Transaction, TransactionAction};
 
     fn make_entry(
         path: &str,
@@ -1134,5 +1144,62 @@ mod tests {
         assert_eq!(metadata.schema().as_ref(), schema.as_ref());
         assert_eq!(metadata.partition_spec().spec_id(), 3);
         assert_eq!(first.partition_spec_id, 3);
+    }
+
+    #[tokio::test]
+    async fn test_append_after_a_parent_ahead_of_the_clock_gets_the_parent_timestamp_plus_one() {
+        let catalog = new_memory_catalog().await;
+        let table = make_v2_minimal_table_in_catalog(&catalog).await;
+        let file = |path: &str| {
+            DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(path.to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(100)
+                .record_count(1)
+                .partition_spec_id(table.metadata().default_partition_spec_id())
+                .partition(Struct::from_iter([Some(Literal::long(1))]))
+                .build()
+                .unwrap()
+        };
+        let tx = Transaction::new(&table);
+        let action = tx.fast_append().add_data_files(vec![file("1.parquet")]);
+        let appended = action.apply(tx).unwrap().commit(&catalog).await.unwrap();
+        let parent_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let parent = appended.metadata().current_snapshot().unwrap().as_ref();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .set_branch_snapshot(parent.clone().with_timestamp_ms(parent_ms), MAIN_BRANCH)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.clone().with_metadata(Arc::new(metadata));
+
+        let action = Transaction::new(&table)
+            .fast_append()
+            .add_data_files(vec![file("2.parquet")]);
+        let mut commit = Arc::new(action).commit(&table).await.unwrap();
+
+        assert_eq!(
+            added_snapshot_timestamp_ms(&commit.take_updates()),
+            parent_ms + 1
+        );
+    }
+
+    #[test]
+    fn test_snapshot_after_an_older_parent_gets_the_current_time() {
+        let table = make_table_with_main_at(chrono::Utc::now().timestamp_millis() - 60 * 60_000);
+
+        let before_ms = chrono::Utc::now().timestamp_millis();
+        let timestamp_ms = new_snapshot_timestamp_ms(table.metadata());
+        let after_ms = chrono::Utc::now().timestamp_millis();
+
+        assert!(
+            (before_ms..=after_ms).contains(&timestamp_ms),
+            "{timestamp_ms} not in {before_ms}..={after_ms}"
+        );
     }
 }

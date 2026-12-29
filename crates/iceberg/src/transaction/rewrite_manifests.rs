@@ -34,7 +34,9 @@ use crate::spec::{
     partition_summaries,
 };
 use crate::table::Table;
-use crate::transaction::snapshot::{generate_unique_snapshot_id, main_branch_retention};
+use crate::transaction::snapshot::{
+    generate_unique_snapshot_id, main_branch_retention, new_snapshot_timestamp_ms,
+};
 use crate::transaction::{ActionCommit, TransactionAction};
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
@@ -531,7 +533,7 @@ fn rewrite_commit(
         additional_properties: properties,
     };
 
-    let commit_ts = chrono::Utc::now().timestamp_millis();
+    let commit_ts = new_snapshot_timestamp_ms(metadata);
     let new_snapshot = Snapshot::builder()
         .with_manifest_list(manifest_list_path)
         .with_snapshot_id(snapshot_id)
@@ -939,7 +941,7 @@ mod tests {
 
     use futures::future::BoxFuture;
 
-    use super::RewriteManifestsAction;
+    use super::{RewriteManifestsAction, rewrite_commit};
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
@@ -949,9 +951,9 @@ mod tests {
     };
     use crate::table::Table;
     use crate::transaction::tests::{
-        append_files, make_v1_minimal_table_in_catalog, make_v2_minimal_table,
-        make_v2_minimal_table_in_catalog, make_v3_minimal_table_in_catalog, set_main_retention,
-        stage_delete_files,
+        added_snapshot_timestamp_ms, append_files, make_table_with_main_at,
+        make_v1_minimal_table_in_catalog, make_v2_minimal_table, make_v2_minimal_table_in_catalog,
+        make_v3_minimal_table_in_catalog, set_main_retention, stage_delete_files,
     };
     use crate::transaction::{ApplyTransactionAction, Transaction, TransactionAction};
     use crate::{Catalog, TableUpdate};
@@ -3426,6 +3428,24 @@ mod tests {
             RewriteManifestsAction::rebase(&base, &snapshot, &head)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_rewrite_after_a_parent_ahead_of_the_clock_gets_the_parent_timestamp_plus_one() {
+        let parent_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let table = make_table_with_main_at(parent_ms);
+
+        let mut commit = rewrite_commit(
+            &table,
+            2,
+            "memory:///snap-2.avro".to_string(),
+            HashMap::new(),
+        );
+
+        assert_eq!(
+            added_snapshot_timestamp_ms(&commit.take_updates()),
+            parent_ms + 1
         );
     }
 }
