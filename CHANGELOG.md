@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+* `TableMetadataBuilder::set_last_updated_ms` sets `last-updated-ms` of the new metadata, so a catalog can store its own commit time.
+
 ### Breaking Changes
 
 * `FileWrite::close`, `EncryptedOutputFile::write`, `ManifestListWriter::close`, and `PuffinWriter::close` now return `Result<io::FileMetadata>` instead of `Result<()>`. The returned size is the on-disk size, including encryption overhead. Custom `FileWrite` implementations must return the number of bytes stored.
@@ -33,6 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 * `EncryptedInputFile::metadata()` is now synchronous and derives the plaintext size from key metadata without a storage stat. Remove `.await` from calls to this method.
 * AGS1 readers now require `StandardKeyMetadata::file_length` and reject missing or invalid lengths without falling back to a storage stat. AGS1-encrypted manifests, manifest lists, and Puffin files written by earlier development builds without this field must be rewritten using a build that can still read them before upgrading. This matches the Java client's read contract.
 * `iceberg_catalog_loader::BoxedCatalogBuilder` has a new required method, `with_runtime`. Types implementing `CatalogBuilder` get it through the blanket impl; types implementing `BoxedCatalogBuilder` directly (for example, a wrapper around another `Box<dyn BoxedCatalogBuilder>`) must implement it, typically by forwarding the runtime to the builder they wrap.
+* `TableMetadataBuilder` no longer copies the timestamp of an added snapshot into `last-updated-ms`. It stores the commit time, as Iceberg Java does since 1.11: the current time, or the time given to `set_last_updated_ms`. `add_snapshot` no longer refuses a snapshot more than a minute before the table's `last-updated-ms`, and `build` now fails if the commit leaves `main` on a snapshot it added that is more than a minute after the commit time.
+* `TableMetadataBuilder` logs only the snapshot `main` ends on; earlier moves of `main` in the same commit get no snapshot log entry. Iceberg Java logs earlier moves of `main` to existing snapshots.
 
 ## [v0.10.1] - 2026-07-28
 
