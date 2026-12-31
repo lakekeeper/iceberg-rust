@@ -47,13 +47,16 @@ pub(crate) fn main_branch_retention(metadata: &TableMetadata) -> SnapshotRetenti
     }
 }
 
-/// The timestamp of a new snapshot on `main`: the current time, but later than the parent even when
-/// the parent's writer had a clock running ahead.
+/// The timestamp of a new snapshot on `main`: the current time, but later than the parent and the
+/// last snapshot log entry even when their writer had a clock running ahead. A table whose `main`
+/// was removed has no parent snapshot but keeps its log.
 pub(crate) fn new_snapshot_timestamp_ms(metadata: &TableMetadata) -> i64 {
+    let parent_ms = metadata.current_snapshot().map(|s| s.timestamp_ms());
+    let last_logged_ms = metadata.history().last().map(|entry| entry.timestamp_ms());
     let now_ms = chrono::Utc::now().timestamp_millis();
-    metadata.current_snapshot().map_or(now_ms, |parent| {
-        now_ms.max(parent.timestamp_ms().saturating_add(1))
-    })
+    parent_ms
+        .max(last_logged_ms)
+        .map_or(now_ms, |last_ms| now_ms.max(last_ms.saturating_add(1)))
 }
 
 pub(crate) fn generate_unique_snapshot_id(table: &Table) -> i64 {
@@ -1187,6 +1190,22 @@ mod tests {
             added_snapshot_timestamp_ms(&commit.take_updates()),
             parent_ms + 1
         );
+    }
+
+    #[test]
+    fn test_snapshot_after_main_was_removed_gets_the_last_logged_timestamp_plus_one() {
+        let logged_ms = chrono::Utc::now().timestamp_millis() + 2 * 60 * 60_000;
+        let metadata = make_table_with_main_at(logged_ms)
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .remove_ref(MAIN_BRANCH)
+            .build()
+            .unwrap()
+            .metadata;
+        assert!(metadata.current_snapshot().is_none());
+
+        assert_eq!(new_snapshot_timestamp_ms(&metadata), logged_ms + 1);
     }
 
     #[test]
