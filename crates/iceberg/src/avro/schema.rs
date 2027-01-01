@@ -18,6 +18,7 @@
 //! Conversion between iceberg and avro schema.
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
+use std::num::NonZeroUsize;
 
 use apache_avro::Schema as AvroSchema;
 use apache_avro::schema::{
@@ -403,7 +404,8 @@ pub(crate) fn avro_decimal_schema(precision: usize, scale: usize) -> Result<Avro
     // Iceberg spec: Stored as _fixed_ using the minimum number of bytes for the given precision.
     // https://iceberg.apache.org/spec/#avro
     Ok(AvroSchema::Decimal(DecimalSchema {
-        precision,
+        precision: NonZeroUsize::new(precision)
+            .ok_or_else(|| invalid_data!("Decimal precision must be positive"))?,
         scale,
         inner: InnerDecimalSchema::Fixed(FixedSchema {
             // Name is not restricted by the spec.
@@ -625,7 +627,7 @@ impl AvroSchemaVisitor for AvroSchemaToSchema {
     fn primitive(&mut self, schema: &AvroSchema) -> Result<Option<Type>> {
         let schema_type = match schema {
             AvroSchema::Decimal(decimal) => {
-                Type::decimal(decimal.precision as u32, decimal.scale as u32)?
+                Type::decimal(decimal.precision.get() as u32, decimal.scale as u32)?
             }
             AvroSchema::Date => Type::Primitive(PrimitiveType::Date),
             AvroSchema::TimeMicros => Type::Primitive(PrimitiveType::Time),
@@ -1102,7 +1104,7 @@ mod tests {
     #[test]
     fn test_schema_with_array_map_without_parsing() {
         // Unlike `test_schema_with_array_map`, this converts an Avro schema built
-        // in code, which keeps `logicalType: map` in apache-avro 0.22.
+        // in code.
         let map = |key_id, value_id, value_required| {
             Type::Map(MapType {
                 key_field: NestedField::map_key_element(key_id, PrimitiveType::Boolean.into())
@@ -1129,10 +1131,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "apache-avro 0.22 drops `logicalType: map` when parsing schema JSON \
-                (https://github.com/apache/avro-rs/issues/654), so avro_schema_to_schema \
-                reads a parsed map array as a list. Fixed by \
-                https://github.com/apache/avro-rs/pull/656, which is not yet released."]
     fn test_schema_with_array_map() {
         let avro_schema = {
             AvroSchema::parse_str(

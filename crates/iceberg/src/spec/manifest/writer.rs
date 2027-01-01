@@ -888,9 +888,8 @@ mod tests {
     #[tokio::test]
     async fn test_write_manifest_header_marks_int_keyed_maps() {
         // Java and PyIceberg read an array of key-value records as a map only if
-        // it has `logicalType: map`. apache-avro 0.22 drops the attribute when it
-        // parses a schema (https://github.com/apache/avro-rs/issues/654), so this
-        // checks the schema JSON in the written header.
+        // it has `logicalType: map`. This checks the schema JSON in the written
+        // header.
         let bs = roundtrip_two_partition_fields_of_type(Type::Primitive(PrimitiveType::Int), [
             Literal::int(1),
             Literal::int(2),

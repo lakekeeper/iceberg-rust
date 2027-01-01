@@ -84,7 +84,7 @@ pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
 /// a file's header. Resolving finds a repeated definition, which parsing
 /// accepts. Returns the parsed schema.
 fn parse_resolved(schema: &JsonValue) -> apache_avro::AvroResult<AvroSchema> {
-    let parsed = AvroSchema::parse(schema)?;
+    let parsed = AvroSchema::parse(schema.clone())?;
     ResolvedSchema::try_from(&parsed)?;
     Ok(parsed)
 }
@@ -457,7 +457,7 @@ mod tests {
 
         let parsed = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
 
-        let expected = AvroSchema::parse(&json!({"type": "record", "name": "r", "fields": [
+        let expected = AvroSchema::parse(json!({"type": "record", "name": "r", "fields": [
             {"name": "gr_xF6_xDFe", "type": ["null", decimal_10_2()], "iceberg-field-name": "größe"},
             {"name": "b", "type": ["null", "decimal_10_2"]},
         ]}))
@@ -484,7 +484,7 @@ mod tests {
 
             let parsed = parse_writer_schema(&serde_json::to_vec(&schema).unwrap()).unwrap();
 
-            let expected = AvroSchema::parse(&json!({"type": "record", "name": "r", "fields": [
+            let expected = AvroSchema::parse(json!({"type": "record", "name": "r", "fields": [
                 {"name": "gr_xF6_xDFe", "type": "int", "iceberg-field-name": "größe"},
                 {"name": "b", "type": named_type},
             ]}))
@@ -638,7 +638,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_value(parsed).unwrap(),
-            serde_json::to_value(AvroSchema::parse(&schema).unwrap()).unwrap()
+            serde_json::to_value(AvroSchema::parse(schema).unwrap()).unwrap()
         );
     }
 
