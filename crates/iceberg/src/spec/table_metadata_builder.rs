@@ -342,7 +342,10 @@ impl TableMetadataBuilder {
     /// - For format version >= 3: the first-row-id of the snapshot is lower than the next-row-id of the table.
     ///   The error is a retryable [`ErrorKind::CatalogCommitConflicts`].
     /// - For format version >= 3: added-rows is null or first-row-id is null.
-    /// - For format version >= 3: next-row-id would overflow when adding added-rows.
+    /// - For format version >= 3: first-row-id plus added-rows overflows.
+    ///
+    /// A first-row-id ahead of the table's next-row-id is accepted. The new next-row-id is the
+    /// snapshot's first-row-id plus its added-rows.
     pub fn add_snapshot(mut self, snapshot: Snapshot) -> Result<Self> {
         if self
             .metadata
@@ -366,9 +369,8 @@ impl TableMetadataBuilder {
             )));
         }
 
-        let mut added_rows = None;
         if self.metadata.format_version >= MIN_FORMAT_VERSION_ROW_LINEAGE {
-            if let Some((first_row_id, added_rows_count)) = snapshot.row_range() {
+            if let Some((first_row_id, added_rows)) = snapshot.row_range() {
                 if first_row_id < self.metadata.next_row_id {
                     return Err(stale_snapshot(format!(
                         "Cannot add a snapshot, first-row-id is behind table next-row-id: {first_row_id} < {}",
@@ -376,24 +378,17 @@ impl TableMetadataBuilder {
                     )));
                 }
 
-                added_rows = Some(added_rows_count);
+                self.metadata.next_row_id =
+                    first_row_id.checked_add(added_rows).ok_or_else(|| {
+                        invalid_data!(
+                            "Cannot add snapshot: next-row-id overflowed when adding added-rows"
+                        )
+                    })?;
             } else {
                 return Err(invalid_data!(
                     "Cannot add a snapshot: first-row-id is null. first-row-id must be set for format version >= {MIN_FORMAT_VERSION_ROW_LINEAGE}",
                 ));
             }
-        }
-
-        if let Some(added_rows) = added_rows {
-            self.metadata.next_row_id = self
-                .metadata
-                .next_row_id
-                .checked_add(added_rows)
-                .ok_or_else(|| {
-                    invalid_data!(
-                        "Cannot add snapshot: next-row-id overflowed when adding added-rows"
-                    )
-                })?;
         }
 
         // Mutation happens in next line - must be infallible from here
@@ -4166,6 +4161,40 @@ mod tests {
         );
         assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
         assert!(err.retryable());
+    }
+
+    #[test]
+    fn test_row_lineage_first_row_id_ahead_moves_next_row_id_past_the_snapshot() {
+        let base = builder_without_changes(FormatVersion::V3)
+            .build()
+            .unwrap()
+            .metadata;
+        assert_eq!(base.next_row_id(), 0);
+
+        // The snapshot holds the rows [5, 8) and skips [0, 5)
+        let ahead = Snapshot::builder()
+            .with_snapshot_id(0)
+            .with_timestamp_ms(base.last_updated_ms + 1)
+            .with_sequence_number(0)
+            .with_schema_id(0)
+            .with_manifest_list("foo")
+            .with_parent_snapshot_id(None)
+            .with_summary(Summary {
+                operation: Operation::Append,
+                additional_properties: HashMap::new(),
+            })
+            .with_row_range(5, 3)
+            .build();
+
+        let metadata = base
+            .into_builder(None)
+            .add_snapshot(ahead)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert_eq!(metadata.next_row_id(), 8);
     }
 
     #[test]
