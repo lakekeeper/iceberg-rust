@@ -64,15 +64,18 @@ const SCHEMA_KEY: &str = "avro.schema";
 /// error for the schema as written. When the repaired schema is rejected too,
 /// the error's `Display` also shows that error.
 pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
-    let mut schema: JsonValue = serde_json::from_slice(json)?;
-    let error = match parse_resolved(&schema) {
+    let error = match parse_resolved(serde_json::from_slice(json)?) {
         Ok(parsed) => return Ok(parsed),
         Err(error) => error,
     };
-    if !is_repairable(&error) || repair_schema(&mut schema).is_none() {
+    if !is_repairable(&error) {
         return Err(error.into());
     }
-    parse_resolved(&schema).map_err(|retry_error| {
+    let mut schema = serde_json::from_slice(json)?;
+    if repair_schema(&mut schema).is_none() {
+        return Err(error.into());
+    }
+    parse_resolved(schema).map_err(|retry_error| {
         Error::from(error).with_context(
             "error after repairing the Avro schema",
             retry_error.to_string(),
@@ -83,8 +86,8 @@ pub fn parse_writer_schema(json: &[u8]) -> Result<AvroSchema> {
 /// Parses `schema` and resolves its names, as `apache-avro` does when it reads
 /// a file's header. Resolving finds a repeated definition, which parsing
 /// accepts. Returns the parsed schema.
-fn parse_resolved(schema: &JsonValue) -> apache_avro::AvroResult<AvroSchema> {
-    let parsed = AvroSchema::parse(schema.clone())?;
+fn parse_resolved(schema: JsonValue) -> apache_avro::AvroResult<AvroSchema> {
+    let parsed = AvroSchema::parse(schema)?;
     ResolvedSchema::try_from(&parsed)?;
     Ok(parsed)
 }
