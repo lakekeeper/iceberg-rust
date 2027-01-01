@@ -224,6 +224,14 @@ impl Snapshot {
             ..self
         }
     }
+
+    /// Change the parent of this snapshot. `None` means that it has no parent.
+    pub fn with_parent_snapshot_id(self, parent_snapshot_id: Option<i64>) -> Self {
+        Self {
+            parent_snapshot_id,
+            ..self
+        }
+    }
 }
 
 pub(super) mod _serde {
