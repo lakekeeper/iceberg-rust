@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(data_files, actual_data_file);
     }
 
-    /// apache-avro 0.22 checks the writer schema for repeated names only when
+    /// apache-avro checks the writer schema for repeated names only when
     /// the reader has no reader schema, so this path reads 0.21 output without
     /// the header rewrite that `Manifest::parse_avro` needs.
     #[test]
